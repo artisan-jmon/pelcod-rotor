@@ -1,0 +1,324 @@
+"""Prueba del rotor real conectado a la Jetson (RS485 en /dev/ttyTHS1, pin de dirección 112).
+
+Etapas:
+  1. Entorno: versión de Python, puerto serie, chip GPIO, permisos y grupos.
+  2. Pin de dirección: reserva la línea y (opcional) la conmuta para medirla.
+  3. Consulta en bruto: envía las consultas de pan/tilt y muestra los bytes que vuelven.
+  4. RotorProcess: varias consultas de posición con tiempos.
+
+Uso (desde la carpeta del proyecto):
+    uv run scripts/test_jetson.py                    # prueba completa con la configuración por defecto
+    uv run scripts/test_jetson.py --count 20         # 20 consultas en la etapa 4
+    uv run scripts/test_jetson.py --toggle-pin       # conmuta el pin para medirlo con multímetro/LED
+    uv run scripts/test_jetson.py --scan             # busca baudios y dirección si el rotor no responde
+    uv run scripts/test_jetson.py --port /dev/ttyUSB0 --baud 9600 --address 2
+"""
+
+import argparse
+import errno
+import grp
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+BAUDS_SCAN = (2400, 4800, 9600, 19200)
+
+# Se cargan en load_modules(), después de fijar las variables de entorno
+config = pelcod = serial = RotorProcess = None
+
+
+# --- Utilidades de salida ---------------------------------------------------
+def section(title):
+    print(f"\n=== {title} ===")
+
+
+def ok(msg):
+    print(f"  [OK]    {msg}")
+
+
+def warn(msg):
+    print(f"  [AVISO] {msg}")
+
+
+def fail(msg):
+    print(f"  [FALLO] {msg}")
+
+
+def hint(msg):
+    print(f"          -> {msg}")
+
+
+def hexs(data):
+    return data.hex(" ") if data else "(nada)"
+
+
+# --- Configuración ----------------------------------------------------------
+def parse_args():
+    p = argparse.ArgumentParser(description="Prueba del rotor Pelco-D en la Jetson")
+    p.add_argument("--port", default=os.environ.get("ROTOR_PORT", "/dev/ttyTHS1"))
+    p.add_argument("--baud", type=int, default=int(os.environ.get("ROTOR_BAUD", "2400")))
+    p.add_argument("--address", type=int, default=int(os.environ.get("ROTOR_ADDR", "1")))
+    p.add_argument("--chip", default=os.environ.get("ROTOR_GPIO_CHIP", "/dev/gpiochip0"))
+    p.add_argument("--line", type=int, default=int(os.environ.get("ROTOR_GPIO_LINE", "112")))
+    p.add_argument("--count", type=int, default=10, help="consultas en la etapa 4")
+    p.add_argument("--toggle-pin", action="store_true",
+                   help="conmuta el pin TX/RX con pausas para medirlo")
+    p.add_argument("--scan", action="store_true",
+                   help="prueba baudios y direcciones buscando el rotor")
+    p.add_argument("--scan-max-address", type=int, default=8)
+    p.add_argument("--sim-pin", action="store_true",
+                   help="pin simulado (para probar el script sin Jetson)")
+    return p.parse_args()
+
+
+def load_modules(args):
+    """Fija la configuración por variables de entorno y carga los módulos del proyecto."""
+    global config, pelcod, serial, RotorProcess
+    os.environ.update({
+        "ROTOR_PORT": args.port,
+        "ROTOR_BAUD": str(args.baud),
+        "ROTOR_ADDR": str(args.address),
+        "ROTOR_GPIO_CHIP": args.chip,
+        "ROTOR_GPIO_LINE": str(args.line),
+        "ROTOR_SIM": "1" if args.sim_pin else "0",
+    })
+    sys.path.insert(0, str(SRC))
+    import serial as _serial
+    import config as _config
+    import pelcod as _pelcod
+    from rotor import RotorProcess as _RotorProcess
+    serial, config, pelcod, RotorProcess = _serial, _config, _pelcod, _RotorProcess
+
+
+def find_position(data, expected_cmd, address):
+    """Busca en los bytes recibidos una respuesta de posición válida."""
+    for i in range(len(data) - pelcod.FRAME_LEN + 1):
+        if data[i] != pelcod.SYNC:
+            continue
+        try:
+            return pelcod.parse_position(data[i:i + pelcod.FRAME_LEN], expected_cmd, address)
+        except ValueError:
+            continue
+    return None
+
+
+def raw_exchange(port, frame, wait=0.5):
+    """Envía una trama y devuelve todos los bytes que lleguen en 'wait' segundos."""
+    port.send(frame)
+    ser = port.serial
+    old_timeout = ser.timeout
+    try:
+        ser.timeout = wait
+        data = ser.read(pelcod.FRAME_LEN)
+        ser.timeout = 0.1
+        data += ser.read(64)  # por si llega algo más (eco, basura...)
+    finally:
+        ser.timeout = old_timeout
+    return data
+
+
+# --- Etapa 1: entorno -------------------------------------------------------
+def check_environment(args):
+    section("1. Entorno")
+    good = True
+    print(f"  Python {sys.version.split()[0]}  ({sys.executable})")
+
+    groups = {grp.getgrgid(g).gr_name for g in os.getgroups()}
+    print(f"  Grupos del usuario: {', '.join(sorted(groups)) or '(ninguno)'}")
+
+    if not os.path.exists(args.port):
+        fail(f"no existe {args.port}")
+        hint("revisa que la UART esté habilitada en el device tree / jetson-io")
+        return False
+    if os.access(args.port, os.R_OK | os.W_OK):
+        ok(f"{args.port} accesible")
+    else:
+        fail(f"sin permisos de lectura/escritura en {args.port}")
+        hint("sudo usermod -aG dialout $USER  (y cierra sesión)")
+        good = False
+
+    if args.sim_pin:
+        warn("pin simulado: no se comprueba el chip GPIO")
+        return good
+    if not os.path.exists(args.chip):
+        fail(f"no existe {args.chip}")
+        return False
+    if os.access(args.chip, os.R_OK | os.W_OK):
+        ok(f"{args.chip} accesible")
+    else:
+        fail(f"sin permisos en {args.chip}")
+        hint("sudo usermod -aG gpio $USER  (y cierra sesión)")
+        good = False
+    return good
+
+
+# --- Etapa 2: pin de dirección ---------------------------------------------
+def test_pin(args):
+    section(f"2. Pin de dirección ({args.chip}, línea {args.line})")
+    if args.sim_pin:
+        warn("pin simulado: se omite")
+        return True
+    try:
+        pin = config.DirectionPin(args.chip, args.line, initial=config.PIN_RX)
+    except OSError as error:
+        fail(f"no se pudo reservar la línea: {error}")
+        if error.errno == errno.EBUSY:
+            hint("otro proceso la tiene reservada (compruébalo con: gpioinfo | grep -w 112)")
+        elif error.errno in (errno.EACCES, errno.EPERM):
+            hint("problema de permisos en el chip GPIO")
+        elif error.errno == errno.EINVAL:
+            hint(f"la línea {args.line} no existe en {args.chip}; prueba otro --chip")
+        return False
+    try:
+        ok(f"línea {args.line} reservada como salida, en RX ({config.PIN_RX})")
+        if args.toggle_pin:
+            print("  Conmutando el pin (mide con multímetro o LED). Ctrl+C para parar.")
+            try:
+                for _ in range(5):
+                    for value, name in ((config.PIN_TX, "TX"), (config.PIN_RX, "RX")):
+                        pin.set(value)
+                        print(f"          pin = {value} ({name})")
+                        time.sleep(2)
+            except KeyboardInterrupt:
+                print()
+            pin.set(config.PIN_RX)
+    finally:
+        pin.close()
+    return True
+
+
+# --- Etapa 3: consulta en bruto --------------------------------------------
+def test_raw(args):
+    section(f"3. Consulta en bruto ({args.port}, {args.baud} baudios, dirección {args.address})")
+    try:
+        port = config.RS485Port(args.port, args.baud)
+    except (OSError, serial.SerialException) as error:
+        fail(f"no se pudo abrir el puerto: {error}")
+        return False
+
+    good = True
+    try:
+        for name, query, resp_cmd in (
+            ("pan", pelcod.query_pan(args.address), pelcod.RESPONSE_PAN),
+            ("tilt", pelcod.query_tilt(args.address), pelcod.RESPONSE_TILT),
+        ):
+            data = raw_exchange(port, query)
+            print(f"  {name:4}  TX: {hexs(query)}")
+            print(f"        RX: {hexs(data)}")
+            value = find_position(data, resp_cmd, args.address)
+            if value is not None:
+                ok(f"{name} = {value / 100:.2f}°")
+                if data.startswith(query):
+                    warn("se recibe el eco de la propia trama (el receptor sigue activo al transmitir)")
+                continue
+            good = False
+            if not data:
+                fail("no llega nada")
+                hint("revisa alimentación del rotor, A/B (prueba a cruzarlos) y la masa común")
+                hint("comprueba la polaridad del pin (TX=0, RX=1) con --toggle-pin")
+                hint("prueba --scan por si los baudios o la dirección no coinciden")
+            elif data == query:
+                fail("solo se recibe el eco de la trama enviada, el rotor no contesta")
+                hint("el rotor puede no admitir la consulta 0x51/0x53, o la dirección no coincide")
+            else:
+                fail("llegan bytes pero no forman una respuesta válida")
+                hint("suele ser velocidad en baudios incorrecta o A/B cruzados: prueba --scan")
+    finally:
+        port.close()
+    return good
+
+
+# --- Etapa 4: RotorProcess --------------------------------------------------
+def test_process(args):
+    section(f"4. RotorProcess ({args.count} consultas)")
+    rotor = RotorProcess(address=args.address, port=args.port, baudrate=args.baud)
+    try:
+        rotor.start()
+    except Exception as error:
+        fail(f"no arrancó: {type(error).__name__}: {error}")
+        return False
+
+    times, errors = [], 0
+    try:
+        for i in range(1, args.count + 1):
+            t0 = time.monotonic()
+            try:
+                pan, tilt = rotor.get_position()
+            except Exception as error:
+                errors += 1
+                print(f"  {i:3}  error: {type(error).__name__}: {error}")
+                continue
+            dt = (time.monotonic() - t0) * 1000
+            times.append(dt)
+            signed_tilt = tilt - 360 if tilt > 180 else tilt
+            print(f"  {i:3}  pan = {pan:7.2f}°   tilt = {tilt:7.2f}°"
+                  f"  (con signo: {signed_tilt:+7.2f}°)   {dt:6.1f} ms")
+    finally:
+        rotor.stop()
+
+    if times:
+        print(f"  Tiempo por consulta: media {statistics.mean(times):.1f} ms, "
+              f"mín {min(times):.1f} ms, máx {max(times):.1f} ms")
+    if errors:
+        fail(f"{errors}/{args.count} consultas fallidas")
+        return False
+    ok(f"{args.count}/{args.count} consultas correctas; proceso detenido: {not rotor.is_alive()}")
+    return True
+
+
+# --- Búsqueda de baudios y dirección ---------------------------------------
+def scan(args):
+    section(f"Búsqueda de baudios y dirección (1..{args.scan_max_address})")
+    found = []
+    for baud in BAUDS_SCAN:
+        try:
+            port = config.RS485Port(args.port, baud)
+        except (OSError, serial.SerialException) as error:
+            fail(f"no se pudo abrir el puerto: {error}")
+            return False
+        try:
+            for address in range(1, args.scan_max_address + 1):
+                data = raw_exchange(port, pelcod.query_pan(address), wait=0.3)
+                value = find_position(data, pelcod.RESPONSE_PAN, address)
+                if value is not None:
+                    ok(f"responde a {baud} baudios, dirección {address} (pan = {value / 100:.2f}°)")
+                    found.append((baud, address))
+                elif data and data != pelcod.query_pan(address):
+                    print(f"  {baud:5} baudios, dir {address}: bytes no válidos {hexs(data)}")
+        finally:
+            port.close()
+        print(f"  {baud} baudios: revisado")
+    if not found:
+        fail("ninguna combinación ha respondido")
+        hint("revisa cableado, alimentación y polaridad del pin; o amplía --scan-max-address")
+        return False
+    baud, address = found[0]
+    hint(f"vuelve a lanzar con: --baud {baud} --address {address}")
+    return True
+
+
+def main():
+    args = parse_args()
+    load_modules(args)
+
+    if not check_environment(args):
+        print("\nCorrige el entorno antes de seguir.")
+        return 1
+    if not test_pin(args):
+        return 1
+    if args.scan:
+        return 0 if scan(args) else 1
+    if not test_raw(args):
+        print("\nLa consulta en bruto ha fallado; se omite la etapa 4.")
+        return 1
+    if not test_process(args):
+        return 1
+    print("\nTodo correcto.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
