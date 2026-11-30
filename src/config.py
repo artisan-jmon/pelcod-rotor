@@ -1,10 +1,12 @@
-""" Configure the serial port and the the rx/tx control.
-    ROTOR_PORT        serial port             (default /dev/ttyTHS1)
-    ROTOR_BAUD        baudrate                (default 9600)
-    ROTOR_ADDR        Pelco-D address         (deafult 1)
-    ROTOR_GPIO_CHIP   chip GPIO               (default /dev/gpiochip0)
-    ROTOR_GPIO_LINE   control pin for rx/tx   (default 112)
-    ROTOR_SIM=1       virtual rotor           (debug without Jetson)
+"""Configuración del puerto serie y control del pin de dirección del RS485.
+
+Todos los valores se pueden sobreescribir con variables de entorno:
+    ROTOR_PORT        puerto serie            (por defecto /dev/ttyTHS1)
+    ROTOR_BAUD        baudios                 (por defecto 2400)
+    ROTOR_ADDR        dirección Pelco-D       (por defecto 1)
+    ROTOR_GPIO_CHIP   chip GPIO               (por defecto /dev/gpiochip0)
+    ROTOR_GPIO_LINE   línea del pin dirección (por defecto 112)
+    ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
 """
 
 import fcntl
@@ -14,17 +16,21 @@ import time
 
 import serial
 
-# --- Serial port -----------------------------------------------------------
+# --- Puerto serie -----------------------------------------------------------
 SERIAL_PORT = os.environ.get("ROTOR_PORT", "/dev/ttyTHS1")
-BAUDRATE = int(os.environ.get("ROTOR_BAUD", "9600"))
-TIMEOUT = 0.5
+BAUDRATE = int(os.environ.get("ROTOR_BAUD", "2400"))
+TIMEOUT = 0.5  # segundos de espera para la respuesta del rotor
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
-# --- Transceiver RS485 ---------------------------------
+# --- Pin de dirección del transceptor RS485 ---------------------------------
 GPIO_CHIP = os.environ.get("ROTOR_GPIO_CHIP", "/dev/gpiochip0")
 GPIO_LINE = int(os.environ.get("ROTOR_GPIO_LINE", "112"))
-PIN_TX = 0  # tx
-PIN_RX = 1  # rx
+# Polaridad comprobada en la placa: con el pin a 1 el receptor del transceptor se
+# desactiva y, si la UART se abre en ese estado, el driver falla con
+# "Failed to enable FIFO mode: -110". Por eso el pin debe estar en RX (0)
+# siempre que se abra el puerto.
+PIN_TX = 1  # transmitir
+PIN_RX = 0  # recibir
 SIMULATED_PIN = os.environ.get("ROTOR_SIM") == "1"
 
 # ioctl de la interfaz GPIO v1 del kernel (linux/gpio.h)
@@ -61,7 +67,10 @@ class DirectionPin:
 
     def close(self):
         if self._fd is not None:
-            os.close(self._fd)
+            try:
+                self.set(PIN_RX)  # dejar el transceptor en recepción al liberar el pin
+            finally:
+                os.close(self._fd)
             self._fd = None
 
 
@@ -88,6 +97,8 @@ class RS485Port:
         self.pin = pin if pin is not None else (
             SimulatedPin() if SIMULATED_PIN else DirectionPin()
         )
+        # El pin se fija en RX ANTES de abrir el puerto: el driver inicializa la
+        # UART al abrirlo y falla si en ese momento el transceptor está en TX.
         self.pin.set(PIN_RX)
         try:
             self.serial = serial.Serial(
@@ -96,6 +107,7 @@ class RS485Port:
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
                 timeout=timeout,
+                write_timeout=1.0,
             )
         except Exception:
             self.pin.close()

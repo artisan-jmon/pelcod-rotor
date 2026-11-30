@@ -218,7 +218,7 @@ def test_raw(args):
             if not data:
                 fail("no llega nada")
                 hint("revisa alimentación del rotor, A/B (prueba a cruzarlos) y la masa común")
-                hint("comprueba la polaridad del pin (TX=0, RX=1) con --toggle-pin")
+                hint(f"comprueba la polaridad del pin (TX={config.PIN_TX}, RX={config.PIN_RX}) con --toggle-pin")
                 hint("prueba --scan por si los baudios o la dirección no coinciden")
             elif data == query:
                 fail("solo se recibe el eco de la trama enviada, el rotor no contesta")
