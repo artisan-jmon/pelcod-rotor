@@ -11,6 +11,7 @@ Uso (desde la carpeta del proyecto):
     uv run scripts/test_jetson.py --count 20         # 20 consultas en la etapa 4
     uv run scripts/test_jetson.py --toggle-pin       # conmuta el pin para medirlo con multímetro/LED
     uv run scripts/test_jetson.py --scan             # busca baudios y dirección si el rotor no responde
+    uv run scripts/test_jetson.py --move             # mueve el rotor (comprueba que recibe órdenes)
     uv run scripts/test_jetson.py --port /dev/ttyUSB0 --baud 9600 --address 2
 """
 
@@ -69,6 +70,8 @@ def parse_args():
     p.add_argument("--scan", action="store_true",
                    help="prueba baudios y direcciones buscando el rotor")
     p.add_argument("--scan-max-address", type=int, default=8)
+    p.add_argument("--move", action="store_true",
+                   help="mueve el rotor a derecha e izquierda para comprobar que recibe órdenes")
     p.add_argument("--sim-pin", action="store_true",
                    help="pin simulado (para probar el script sin Jetson)")
     return p.parse_args()
@@ -107,8 +110,10 @@ def find_position(data, expected_cmd, address):
 
 def raw_exchange(port, frame, wait=0.5):
     """Envía una trama y devuelve todos los bytes que lleguen en 'wait' segundos."""
+    t0 = time.monotonic()
     port.send(frame)
     port.pin.set(config.PIN_RX)
+    raw_exchange.switch_ms = (time.monotonic() - t0) * 1000
     ser = port.serial
     old_timeout = ser.timeout
     try:
@@ -208,7 +213,9 @@ def test_raw(args):
             ("tilt", pelcod.query_tilt(args.address), pelcod.RESPONSE_TILT),
         ):
             data = raw_exchange(port, query)
-            print(f"  {name:4}  TX: {hexs(query)}")
+            frame_ms = len(query) * 10 / args.baud * 1000
+            print(f"  {name:4}  TX: {hexs(query)}   (trama: {frame_ms:.1f} ms, "
+                  f"pin en RX a los {raw_exchange.switch_ms:.1f} ms)")
             print(f"        RX: {hexs(data)}")
             value = find_position(data, resp_cmd, args.address)
             if value is not None:
@@ -271,6 +278,31 @@ def test_process(args):
     return True
 
 
+# --- Prueba de movimiento -------------------------------------------------
+def test_move(args):
+    section(f"Movimiento ({args.port}, {args.baud} baudios, dirección {args.address})")
+    try:
+        port = config.RS485Port(args.port, args.baud)
+    except (OSError, serial.SerialException) as error:
+        fail(f"no se pudo abrir el puerto: {error}")
+        return False
+    stop = pelcod.build_frame(args.address, 0x00, 0x00, 0x00, 0x00)
+    try:
+        for name, cmd2 in (("derecha", 0x02), ("izquierda", 0x04)):
+            frame = pelcod.build_frame(args.address, 0x00, cmd2, 0x20, 0x00)
+            print(f"  {name:9} TX: {hexs(frame)}  (2 s)")
+            port.send(frame)
+            time.sleep(2)
+            print(f"  {'parar':9} TX: {hexs(stop)}")
+            port.send(stop)
+            time.sleep(1)
+    finally:
+        port.send(stop)
+        port.close()
+    print("  ¿Se ha movido el rotor a la derecha y luego a la izquierda?")
+    return True
+
+
 # --- Búsqueda de baudios y dirección ---------------------------------------
 def scan(args):
     section(f"Búsqueda de baudios y dirección (1..{args.scan_max_address})")
@@ -311,6 +343,8 @@ def main():
         return 1
     if not test_pin(args):
         return 1
+    if args.move:
+        return 0 if test_move(args) else 1
     if args.scan:
         return 0 if scan(args) else 1
     if not test_raw(args):
