@@ -12,7 +12,10 @@ Uso (desde la carpeta del proyecto):
     uv run scripts/test_jetson.py --toggle-pin       # conmuta el pin para medirlo con multímetro/LED
     uv run scripts/test_jetson.py --scan             # busca baudios y dirección si el rotor no responde
     uv run scripts/test_jetson.py --move             # mueve el rotor (comprueba que recibe órdenes)
+    uv run scripts/test_jetson.py --move-scan        # intenta moverlo con cada baudio y dirección
+    uv run scripts/test_jetson.py --move-scan --bauds 9600 --addr-max 255   # todas las direcciones
     uv run scripts/test_jetson.py --port /dev/ttyUSB0 --baud 9600 --address 2
+    uv run scripts/test_jetson.py --port /dev/ttyUSB4 --no-pin --move   # adaptador USB-RS485
 """
 
 import argparse
@@ -70,8 +73,17 @@ def parse_args():
     p.add_argument("--scan", action="store_true",
                    help="prueba baudios y direcciones buscando el rotor")
     p.add_argument("--scan-max-address", type=int, default=8)
+    p.add_argument("--move-scan", action="store_true",
+                   help="manda 'derecha + parar' con cada baudio y dirección")
+    p.add_argument("--bauds", default=",".join(str(b) for b in BAUDS_SCAN),
+                   help="baudios para --scan/--move-scan, separados por comas (ej.: 9600)")
+    p.add_argument("--addr-min", type=int, default=0, help="primera dirección de --move-scan")
+    p.add_argument("--addr-max", type=int, default=None,
+                   help="última dirección de --move-scan (por defecto --scan-max-address; máx. 255)")
     p.add_argument("--move", action="store_true",
                    help="mueve el rotor a derecha e izquierda para comprobar que recibe órdenes")
+    p.add_argument("--no-pin", action="store_true",
+                   help="sin pin de dirección (adaptador USB-RS485 con dirección automática)")
     p.add_argument("--sim-pin", action="store_true",
                    help="pin simulado (para probar el script sin Jetson)")
     return p.parse_args()
@@ -87,6 +99,7 @@ def load_modules(args):
         "ROTOR_GPIO_CHIP": args.chip,
         "ROTOR_GPIO_LINE": str(args.line),
         "ROTOR_SIM": "1" if args.sim_pin else "0",
+        "ROTOR_NO_PIN": "1" if args.no_pin else "0",
     })
     sys.path.insert(0, str(SRC))
     import serial as _serial
@@ -147,8 +160,8 @@ def check_environment(args):
         hint("sudo usermod -aG dialout $USER  (y cierra sesión)")
         good = False
 
-    if args.sim_pin:
-        warn("pin simulado: no se comprueba el chip GPIO")
+    if args.sim_pin or args.no_pin:
+        warn("sin pin real: no se comprueba el chip GPIO")
         return good
     if not os.path.exists(args.chip):
         fail(f"no existe {args.chip}")
@@ -165,8 +178,8 @@ def check_environment(args):
 # --- Etapa 2: pin de dirección ---------------------------------------------
 def test_pin(args):
     section(f"2. Pin de dirección ({args.chip}, línea {args.line})")
-    if args.sim_pin:
-        warn("pin simulado: se omite")
+    if args.sim_pin or args.no_pin:
+        warn("sin pin real: se omite")
         return True
     try:
         pin = config.DirectionPin(args.chip, args.line, initial=config.PIN_IDLE)
@@ -303,19 +316,52 @@ def test_move(args):
     return True
 
 
+# --- Barrido de movimiento -------------------------------------------------
+def move_scan(args):
+    bauds = [int(b) for b in args.bauds.split(",")]
+    addr_max = min(255, args.addr_max if args.addr_max is not None else args.scan_max_address)
+    addresses = range(args.addr_min, addr_max + 1)
+    section(f"Barrido de movimiento: baudios {bauds}, direcciones {args.addr_min}..{addr_max}")
+    print(f"  Unos {len(bauds) * len(addresses) * 0.7 / 60:.1f} min. Mira el rotor y anota la "
+          "combinación en la que se mueva. Ctrl+C para parar.")
+    try:
+        port = config.RS485Port(args.port, bauds[0])  # solo transmite: no escucha el bus
+    except (OSError, serial.SerialException) as error:
+        fail(f"no se pudo abrir el puerto: {error}")
+        return False
+    try:
+        for baud in bauds:
+            port.serial.baudrate = baud
+            for address in addresses:
+                right = pelcod.build_frame(address, 0x00, 0x02, 0x3F, 0x00)
+                stop = pelcod.build_frame(address, 0x00, 0x00, 0x00, 0x00)
+                print(f"  {baud:5} baudios, dirección {address:3}", flush=True)
+                for _ in range(4):          # repetida ~0,4 s, como haría un mando
+                    port.send(right)
+                    time.sleep(0.1)
+                port.send(stop)
+                time.sleep(0.3)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        port.close()
+    return True
+
+
 # --- Búsqueda de baudios y dirección ---------------------------------------
 def scan(args):
     section(f"Búsqueda de baudios y dirección (1..{args.scan_max_address})")
     # El puerto se abre UNA sola vez y se cambia la velocidad sobre la marcha:
     # reabrirlo tras escuchar un bus sin respuesta puede dejar la UART bloqueada (-110).
     try:
-        port = config.RS485Port(args.port, BAUDS_SCAN[0])
+        bauds = [int(b) for b in args.bauds.split(",")]
+        port = config.RS485Port(args.port, bauds[0])
     except (OSError, serial.SerialException) as error:
         fail(f"no se pudo abrir el puerto: {error}")
         return False
     found = []
     try:
-        for baud in BAUDS_SCAN:
+        for baud in bauds:
             port.serial.baudrate = baud
             for address in range(1, args.scan_max_address + 1):
                 data = raw_exchange(port, pelcod.query_pan(address), wait=0.3)
@@ -346,6 +392,8 @@ def main():
         return 1
     if not test_pin(args):
         return 1
+    if args.move_scan:
+        return 0 if move_scan(args) else 1
     if args.move:
         return 0 if test_move(args) else 1
     if args.scan:

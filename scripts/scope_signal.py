@@ -9,6 +9,7 @@ bloquea la UART.
 Uso (desde la carpeta del proyecto):
     python scripts/scope_signal.py
     python scripts/scope_signal.py --baud 2400 --address 2 --seconds 30
+    ROTOR_NO_PIN=1 python scripts/scope_signal.py --port /dev/ttyUSB4   # adaptador USB-RS485
 """
 
 import argparse
