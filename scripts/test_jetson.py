@@ -306,14 +306,17 @@ def test_move(args):
 # --- Búsqueda de baudios y dirección ---------------------------------------
 def scan(args):
     section(f"Búsqueda de baudios y dirección (1..{args.scan_max_address})")
+    # El puerto se abre UNA sola vez y se cambia la velocidad sobre la marcha:
+    # reabrirlo tras escuchar un bus sin respuesta puede dejar la UART bloqueada (-110).
+    try:
+        port = config.RS485Port(args.port, BAUDS_SCAN[0])
+    except (OSError, serial.SerialException) as error:
+        fail(f"no se pudo abrir el puerto: {error}")
+        return False
     found = []
-    for baud in BAUDS_SCAN:
-        try:
-            port = config.RS485Port(args.port, baud)
-        except (OSError, serial.SerialException) as error:
-            fail(f"no se pudo abrir el puerto: {error}")
-            return False
-        try:
+    try:
+        for baud in BAUDS_SCAN:
+            port.serial.baudrate = baud
             for address in range(1, args.scan_max_address + 1):
                 data = raw_exchange(port, pelcod.query_pan(address), wait=0.3)
                 value = find_position(data, pelcod.RESPONSE_PAN, address)
@@ -322,9 +325,9 @@ def scan(args):
                     found.append((baud, address))
                 elif data and data != pelcod.query_pan(address):
                     print(f"  {baud:5} baudios, dir {address}: bytes no válidos {hexs(data)}")
-        finally:
-            port.close()
-        print(f"  {baud} baudios: revisado")
+            print(f"  {baud} baudios: revisado")
+    finally:
+        port.close()
     if not found:
         fail("ninguna combinación ha respondido")
         hint("revisa cableado, alimentación y polaridad del pin; o amplía --scan-max-address")
