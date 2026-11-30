@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-BAUDS_SCAN = (2400, 4800, 9600, 19200)
+BAUDS_SCAN = (9600, 2400, 4800, 19200)
 
 # Se cargan en load_modules(), después de fijar las variables de entorno
 config = pelcod = serial = RotorProcess = None
@@ -59,7 +59,7 @@ def hexs(data):
 def parse_args():
     p = argparse.ArgumentParser(description="Prueba del rotor Pelco-D en la Jetson")
     p.add_argument("--port", default=os.environ.get("ROTOR_PORT", "/dev/ttyTHS1"))
-    p.add_argument("--baud", type=int, default=int(os.environ.get("ROTOR_BAUD", "2400")))
+    p.add_argument("--baud", type=int, default=int(os.environ.get("ROTOR_BAUD", "9600")))
     p.add_argument("--address", type=int, default=int(os.environ.get("ROTOR_ADDR", "1")))
     p.add_argument("--chip", default=os.environ.get("ROTOR_GPIO_CHIP", "/dev/gpiochip0"))
     p.add_argument("--line", type=int, default=int(os.environ.get("ROTOR_GPIO_LINE", "112")))
@@ -108,6 +108,7 @@ def find_position(data, expected_cmd, address):
 def raw_exchange(port, frame, wait=0.5):
     """Envía una trama y devuelve todos los bytes que lleguen en 'wait' segundos."""
     port.send(frame)
+    port.pin.set(config.PIN_RX)
     ser = port.serial
     old_timeout = ser.timeout
     try:
@@ -117,6 +118,7 @@ def raw_exchange(port, frame, wait=0.5):
         data += ser.read(64)  # por si llega algo más (eco, basura...)
     finally:
         ser.timeout = old_timeout
+        port.pin.set(config.PIN_IDLE)  # volver a reposo (TX) en cuanto termina la escucha
     return data
 
 
@@ -162,7 +164,7 @@ def test_pin(args):
         warn("pin simulado: se omite")
         return True
     try:
-        pin = config.DirectionPin(args.chip, args.line, initial=config.PIN_RX)
+        pin = config.DirectionPin(args.chip, args.line, initial=config.PIN_IDLE)
     except OSError as error:
         fail(f"no se pudo reservar la línea: {error}")
         if error.errno == errno.EBUSY:
@@ -173,7 +175,7 @@ def test_pin(args):
             hint(f"la línea {args.line} no existe en {args.chip}; prueba otro --chip")
         return False
     try:
-        ok(f"línea {args.line} reservada como salida, en RX ({config.PIN_RX})")
+        ok(f"línea {args.line} reservada como salida, en reposo TX ({config.PIN_IDLE})")
         if args.toggle_pin:
             print("  Conmutando el pin (mide con multímetro o LED). Ctrl+C para parar.")
             try:
@@ -184,7 +186,7 @@ def test_pin(args):
                         time.sleep(2)
             except KeyboardInterrupt:
                 print()
-            pin.set(config.PIN_RX)
+            pin.set(config.PIN_IDLE)
     finally:
         pin.close()
     return True

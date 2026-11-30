@@ -19,8 +19,7 @@ class Rotor:
         self.port = port if port is not None else config.RS485Port()
 
     def _query(self, frame, response_cmd):
-        self.port.send(frame)
-        response = self.port.read_frame(pelcod.FRAME_LEN)
+        response = self.port.exchange(frame, pelcod.FRAME_LEN)
         if response is None:
             raise TimeoutError("el rotor no ha respondido")
         hundredths = pelcod.parse_position(response, response_cmd, self.address)

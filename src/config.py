@@ -2,7 +2,7 @@
 
 Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_PORT        puerto serie            (por defecto /dev/ttyTHS1)
-    ROTOR_BAUD        baudios                 (por defecto 2400)
+    ROTOR_BAUD        baudios                 (por defecto 9600)
     ROTOR_ADDR        dirección Pelco-D       (por defecto 1)
     ROTOR_GPIO_CHIP   chip GPIO               (por defecto /dev/gpiochip0)
     ROTOR_GPIO_LINE   línea del pin dirección (por defecto 112)
@@ -18,19 +18,20 @@ import serial
 
 # --- Puerto serie -----------------------------------------------------------
 SERIAL_PORT = os.environ.get("ROTOR_PORT", "/dev/ttyTHS1")
-BAUDRATE = int(os.environ.get("ROTOR_BAUD", "2400"))
+BAUDRATE = int(os.environ.get("ROTOR_BAUD", "9600"))
 TIMEOUT = 0.5  # segundos de espera para la respuesta del rotor
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
 # --- Pin de dirección del transceptor RS485 ---------------------------------
 GPIO_CHIP = os.environ.get("ROTOR_GPIO_CHIP", "/dev/gpiochip0")
 GPIO_LINE = int(os.environ.get("ROTOR_GPIO_LINE", "112"))
-# Polaridad comprobada en la placa: con el pin a 1 el receptor del transceptor se
-# desactiva y, si la UART se abre en ese estado, el driver falla con
-# "Failed to enable FIFO mode: -110". Por eso el pin debe estar en RX (0)
-# siempre que se abra el puerto.
-PIN_TX = 1  # transmitir
-PIN_RX = 0  # recibir
+PIN_TX = 0  # la Orin transmite al rotor
+PIN_RX = 1  # la Orin recibe del rotor
+# Estado de reposo del pin: TX. En RX, con el bus en reposo, la línea RX de la UART
+# queda a nivel bajo, y si el puerto se abre (o se cierra) así, el driver falla con
+# "Failed to enable FIFO mode: -110" y la UART queda bloqueada hasta reiniciar.
+# Por eso el pin solo está en RX mientras se espera la respuesta del rotor.
+PIN_IDLE = PIN_TX
 SIMULATED_PIN = os.environ.get("ROTOR_SIM") == "1"
 
 # ioctl de la interfaz GPIO v1 del kernel (linux/gpio.h)
@@ -44,7 +45,7 @@ _FD_OFFSET = struct.calcsize("64I I 64B 32s I")  # posición del campo fd en la 
 class DirectionPin:
     """Pin de dirección controlado con ioctl sobre /dev/gpiochipN (solo librería estándar)."""
 
-    def __init__(self, chip=GPIO_CHIP, line=GPIO_LINE, initial=PIN_RX):
+    def __init__(self, chip=GPIO_CHIP, line=GPIO_LINE, initial=PIN_IDLE):
         request = struct.pack(
             _HANDLE_REQUEST_FMT,
             line, *[0] * 63,               # lineoffsets
@@ -68,7 +69,7 @@ class DirectionPin:
     def close(self):
         if self._fd is not None:
             try:
-                self.set(PIN_RX)  # dejar el transceptor en recepción al liberar el pin
+                self.set(PIN_IDLE)  # dejar el pin en su estado de reposo al liberarlo
             finally:
                 os.close(self._fd)
             self._fd = None
@@ -97,9 +98,9 @@ class RS485Port:
         self.pin = pin if pin is not None else (
             SimulatedPin() if SIMULATED_PIN else DirectionPin()
         )
-        # El pin se fija en RX ANTES de abrir el puerto: el driver inicializa la
-        # UART al abrirlo y falla si en ese momento el transceptor está en TX.
-        self.pin.set(PIN_RX)
+        # El pin se fija en reposo (TX) ANTES de abrir el puerto: el driver inicializa
+        # la UART al abrirlo y falla si en ese momento el transceptor está en RX.
+        self.pin.set(PIN_IDLE)
         try:
             self.serial = serial.Serial(
                 port, baudrate,
@@ -114,14 +115,24 @@ class RS485Port:
             raise
 
     def send(self, frame):
-        """Pone el pin en TX, envía la trama, espera a que salga entera y vuelve a RX."""
-        self.serial.reset_input_buffer()
+        """Envía una trama con el pin en TX y espera a que salga entera (sin pasar a RX)."""
         self.pin.set(PIN_TX)
+        self.serial.reset_input_buffer()
+        self.serial.write(frame)
+        self.serial.flush()  # tcdrain: espera a que salga el último byte
+
+    def exchange(self, frame, length=7):
+        """Envía una trama y espera una respuesta de 'length' bytes.
+
+        El pin pasa a RX solo después de que salga la trama y vuelve a TX (reposo)
+        en cuanto llega la respuesta o vence el timeout.
+        """
+        self.send(frame)
+        self.pin.set(PIN_RX)
         try:
-            self.serial.write(frame)
-            self.serial.flush()  # tcdrain: espera a que salga el último byte
+            return self.read_frame(length)
         finally:
-            self.pin.set(PIN_RX)
+            self.pin.set(PIN_IDLE)
 
     def read_frame(self, length=7):
         """Lee una trama que empiece por 0xFF. Devuelve None si vence el timeout."""
@@ -138,6 +149,7 @@ class RS485Port:
 
     def close(self):
         try:
+            self.pin.set(PIN_IDLE)  # cerrar el puerto con el pin en reposo
             self.serial.close()
         finally:
             self.pin.close()
