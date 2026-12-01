@@ -12,6 +12,7 @@ Uso (desde la carpeta del proyecto):
     uv run scripts/test_jetson.py --toggle-pin       # conmuta el pin para medirlo con multímetro/LED
     uv run scripts/test_jetson.py --scan             # busca baudios y dirección si el rotor no responde
     uv run scripts/test_jetson.py --move             # mueve el rotor (comprueba que recibe órdenes)
+    uv run scripts/test_jetson.py --move-check       # lee, mueve y vuelve a leer (valida unidades)
     uv run scripts/test_jetson.py --move-scan        # intenta moverlo con cada baudio y dirección
     uv run scripts/test_jetson.py --move-scan --bauds 9600 --addr-max 255   # todas las direcciones
     uv run scripts/test_jetson.py --port /dev/ttyUSB0 --baud 9600 --address 2
@@ -79,6 +80,8 @@ def parse_args():
     p.add_argument("--addr-min", type=int, default=0, help="primera dirección de --move-scan")
     p.add_argument("--addr-max", type=int, default=None,
                    help="última dirección de --move-scan (por defecto --scan-max-address; máx. 255)")
+    p.add_argument("--move-check", action="store_true",
+                   help="lee la posición, mueve el rotor y vuelve a leer (para validar unidades)")
     p.add_argument("--move", action="store_true",
                    help="mueve el rotor a derecha e izquierda para comprobar que recibe órdenes")
     p.add_argument("--sim-pin", action="store_true",
@@ -118,7 +121,7 @@ def find_position(data, expected_cmd, address):
 
 
 def raw_exchange(port, frame, wait=0.5):
-    """Envía una trama y devuelve todos los bytes que lleguen en 'wait' segundos."""
+    """Envía una trama y devuelve todo lo recibido hasta una trama válida (+50 ms) o 'wait' s."""
     pending_gap = port._last_activity + port.gap - time.monotonic()
     if pending_gap > 0:
         time.sleep(pending_gap)  # la pausa entre tramas no cuenta en la medida de tiempos
@@ -127,17 +130,41 @@ def raw_exchange(port, frame, wait=0.5):
     port.pin.set(config.PIN_RX)
     raw_exchange.switch_ms = (time.monotonic() - t0) * 1000
     ser = port.serial
-    old_timeout = ser.timeout
+    data = bytearray()
+    deadline = time.monotonic() + wait
+    raw_exchange.reply_ms = None
     try:
-        ser.timeout = wait
-        data = ser.read(pelcod.FRAME_LEN)
-        ser.timeout = 0.1
-        data += ser.read(64)  # por si llega algo más (eco, basura...)
+        while time.monotonic() < deadline:
+            waiting = ser.in_waiting
+            if waiting:
+                if not data:
+                    raw_exchange.reply_ms = (time.monotonic() - t0) * 1000
+                data += ser.read(waiting)
+                if has_valid_frame(data):
+                    deadline = min(deadline, time.monotonic() + 0.05)
+            else:
+                time.sleep(0.002)
     finally:
-        ser.timeout = old_timeout
         port.pin.set(config.PIN_IDLE)  # volver a reposo (TX) en cuanto termina la escucha
         port._last_activity = time.monotonic()
-    return data
+    return bytes(data)
+
+
+def has_valid_frame(data):
+    for i in range(len(data) - pelcod.FRAME_LEN + 1):
+        frame = data[i:i + pelcod.FRAME_LEN]
+        if frame[0] == pelcod.SYNC and pelcod.checksum(frame[1:6]) == frame[6]:
+            return True
+    return False
+
+
+def interpret(kind, raw):
+    """Posibles lecturas de un valor bruto de posición (centésimas de grado)."""
+    signed16 = raw - 65536 if raw >= 32768 else raw
+    text = f"bruto {raw} (0x{raw:04X}): sin signo {raw / 100:.2f}°, int16 {signed16 / 100:+.2f}°"
+    if raw <= 35999:
+        text += f", 360-x {(raw - 36000 if raw > 18000 else raw) / 100:+.2f}°"
+    return f"{kind}: {text}"
 
 
 # --- Etapa 1: entorno -------------------------------------------------------
@@ -232,8 +259,10 @@ def test_raw(args):
                   f"pin en RX a los {raw_exchange.switch_ms:.1f} ms)")
             print(f"        RX: {hexs(data)}")
             value = find_position(data, resp_cmd, args.address)
+            if raw_exchange.reply_ms is not None:
+                print(f"        primer byte recibido a los {raw_exchange.reply_ms:.1f} ms del inicio del envío")
             if value is not None:
-                ok(f"{name} = {value / 100:.2f}°")
+                ok(interpret(name, value))
                 if data.startswith(query):
                     warn("se recibe el eco de la propia trama (el receptor sigue activo al transmitir)")
                 continue
@@ -317,6 +346,46 @@ def test_move(args):
     return True
 
 
+# --- Comprobación de unidades con movimiento -------------------------------
+def move_check(args):
+    section("Comprobación de unidades: leer, mover, volver a leer")
+    print("  El rotor gira a unos 10°/s. Cada movimiento dura 2 s (unos 20°).")
+    try:
+        port = config.RS485Port(args.port, args.baud)
+    except (OSError, serial.SerialException) as error:
+        fail(f"no se pudo abrir el puerto: {error}")
+        return False
+    from rotor import Rotor
+    rotor = Rotor(args.address, port)
+    stop = pelcod.build_frame(args.address, 0x00, 0x00, 0x00, 0x00)
+    moves = (("derecha", 0x02, 0x00), ("izquierda", 0x04, 0x00),
+             ("arriba", 0x08, 0x00), ("abajo", 0x10, 0x00))
+    try:
+        def read(label):
+            try:
+                pan, tilt = rotor.get_pan_raw(), rotor.get_tilt_raw()
+            except Exception as error:
+                print(f"  {label:16} error: {type(error).__name__}: {error}")
+                return None
+            print(f"  {label:16} {interpret('pan', pan)}")
+            print(f"  {'':16} {interpret('tilt', tilt)}")
+            return pan, tilt
+        read("inicio")
+        for name, cmd2, _ in moves:
+            speed_pan = 0x3F if cmd2 in (0x02, 0x04) else 0x00
+            speed_tilt = 0x3F if cmd2 in (0x08, 0x10) else 0x00
+            port.send(pelcod.build_frame(args.address, 0x00, cmd2, speed_pan, speed_tilt))
+            time.sleep(2)
+            port.send(stop)
+            time.sleep(0.5)
+            read(f"tras {name}")
+    finally:
+        port.send(stop)
+        port.close()
+    print("  Compara qué lectura cambia unos 20° en el sentido esperado: esa es la buena.")
+    return True
+
+
 # --- Barrido de movimiento -------------------------------------------------
 def move_scan(args):
     bauds = [int(b) for b in args.bauds.split(",")]
@@ -393,6 +462,8 @@ def main():
         return 1
     if not test_pin(args):
         return 1
+    if args.move_check:
+        return 0 if move_check(args) else 1
     if args.move_scan:
         return 0 if move_scan(args) else 1
     if args.move:

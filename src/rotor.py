@@ -14,16 +14,33 @@ import pelcod
 
 
 class Rotor:
-    def __init__(self, address=config.ADDRESS, port=None):
+    def __init__(self, address=config.ADDRESS, port=None, retries=config.RETRIES):
         self.address = address
+        self.retries = retries
         self.port = port if port is not None else config.RS485Port()
 
+    def _query_raw(self, frame, response_cmd):
+        """Envía una consulta y devuelve el valor bruto (16 bits) de la respuesta."""
+        error = None
+        for _ in range(1 + self.retries):
+            response = self.port.exchange(frame, pelcod.FRAME_LEN)
+            if response is None:
+                error = TimeoutError("el rotor no ha respondido")
+                continue
+            try:
+                return pelcod.parse_position(response, response_cmd, self.address)
+            except ValueError as exc:
+                error = exc
+        raise error
+
+    def get_pan_raw(self):
+        return self._query_raw(pelcod.query_pan(self.address), pelcod.RESPONSE_PAN)
+
+    def get_tilt_raw(self):
+        return self._query_raw(pelcod.query_tilt(self.address), pelcod.RESPONSE_TILT)
+
     def _query(self, frame, response_cmd):
-        response = self.port.exchange(frame, pelcod.FRAME_LEN)
-        if response is None:
-            raise TimeoutError("el rotor no ha respondido")
-        hundredths = pelcod.parse_position(response, response_cmd, self.address)
-        return hundredths / 100.0
+        return self._query_raw(frame, response_cmd) / 100.0
 
     def get_pan(self):
         """Posición de pan en grados."""
@@ -56,7 +73,7 @@ class RotorProcess(mp.Process):
     """
 
     # Métodos de Rotor que se pueden pedir desde fuera
-    _ALLOWED = {"get_pan", "get_tilt", "get_position"}
+    _ALLOWED = {"get_pan", "get_tilt", "get_position", "get_pan_raw", "get_tilt_raw"}
 
     def __init__(self, address=config.ADDRESS, port=config.SERIAL_PORT,
                  baudrate=config.BAUDRATE):
@@ -128,15 +145,23 @@ class RotorProcess(mp.Process):
             raise value
         return value
 
-    def get_pan(self, timeout=2.0):
+    def get_pan(self, timeout=3.0):
         return self._call("get_pan", timeout)
 
-    def get_tilt(self, timeout=2.0):
+    def get_tilt(self, timeout=3.0):
         return self._call("get_tilt", timeout)
 
-    def get_position(self, timeout=3.0):
+    def get_position(self, timeout=6.0):
         """Devuelve (pan, tilt) en grados."""
         return self._call("get_position", timeout)
+
+    def get_pan_raw(self, timeout=3.0):
+        """Valor bruto de pan (16 bits, centésimas de grado), sin convertir."""
+        return self._call("get_pan_raw", timeout)
+
+    def get_tilt_raw(self, timeout=3.0):
+        """Valor bruto de tilt (16 bits, centésimas de grado), sin convertir."""
+        return self._call("get_tilt_raw", timeout)
 
     def stop(self, timeout=2.0):
         """Pide al proceso que cierre el puerto y libere el pin, y espera a que termine."""

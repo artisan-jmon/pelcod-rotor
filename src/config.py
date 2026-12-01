@@ -7,6 +7,7 @@ Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_GPIO_CHIP   chip GPIO               (por defecto /dev/gpiochip0)
     ROTOR_GPIO_LINE   línea del pin dirección (por defecto 112)
     ROTOR_QUERY_GAP   pausa mínima entre tramas, en s (por defecto 0.2)
+    ROTOR_RETRIES     reintentos de una consulta sin respuesta (por defecto 2)
     ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
 """
 
@@ -25,6 +26,7 @@ CLOSE_SETTLE = 0.1  # segundos con el pin en reposo antes de cerrar el puerto
 # Pausa mínima entre el final de un intercambio y la siguiente trama: el rotor
 # puede necesitar tiempo antes de aceptar otra orden o consulta.
 QUERY_GAP = float(os.environ.get("ROTOR_QUERY_GAP", "0.2"))
+RETRIES = int(os.environ.get("ROTOR_RETRIES", "2"))  # reintentos si una consulta no responde
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
 # --- Pin de dirección del transceptor RS485 ---------------------------------
@@ -107,6 +109,7 @@ class RS485Port:
 
     def __init__(self, port=SERIAL_PORT, baudrate=BAUDRATE, timeout=TIMEOUT, pin=None,
                  gap=QUERY_GAP):
+        self.timeout = timeout
         self.gap = gap
         self._last_activity = 0.0
         self.pin = pin if pin is not None else default_pin()
@@ -152,17 +155,24 @@ class RS485Port:
             self._last_activity = time.monotonic()
 
     def read_frame(self, length=7):
-        """Lee una trama que empiece por 0xFF. Devuelve None si vence el timeout."""
-        while True:
-            byte = self.serial.read(1)
-            if not byte:
-                return None
-            if byte[0] == 0xFF:
-                break
-        rest = self.serial.read(length - 1)
-        if len(rest) < length - 1:
-            return None
-        return byte + rest
+        """Espera una trama válida (0xFF + checksum correcto) durante 'timeout' segundos.
+
+        Descarta la basura que entra con el bus en reposo (bytes 0x00 de "break" o
+        ruido) buscando la trama dentro de todo lo recibido. Devuelve None si no llega.
+        """
+        deadline = time.monotonic() + self.timeout
+        buffer = bytearray()
+        while time.monotonic() < deadline:
+            waiting = self.serial.in_waiting
+            if not waiting:
+                time.sleep(0.002)
+                continue
+            buffer += self.serial.read(waiting)
+            for i in range(len(buffer) - length + 1):
+                frame = buffer[i:i + length]
+                if frame[0] == 0xFF and (sum(frame[1:length - 1]) & 0xFF) == frame[length - 1]:
+                    return bytes(frame)
+        return None
 
     def close(self):
         try:
