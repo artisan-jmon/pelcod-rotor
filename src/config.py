@@ -20,6 +20,7 @@ import serial
 SERIAL_PORT = os.environ.get("ROTOR_PORT", "/dev/ttyTHS1")
 BAUDRATE = int(os.environ.get("ROTOR_BAUD", "2400"))
 TIMEOUT = 0.5  # segundos de espera para la respuesta del rotor
+CLOSE_SETTLE = 0.1  # segundos con el pin en reposo antes de cerrar el puerto
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
 # --- Pin de dirección del transceptor RS485 ---------------------------------
@@ -153,7 +154,13 @@ class RS485Port:
 
     def close(self):
         try:
-            self.pin.set(PIN_IDLE)  # cerrar el puerto con el pin en reposo
+            # Antes de cerrar: pin en reposo (TX), esperar a que la línea RX lleve un
+            # rato en reposo y vaciar la entrada. Así la UART no se cierra con un
+            # "break" pendiente de una escucha sin respuesta (posible causa del -110
+            # al reabrir el puerto).
+            self.pin.set(PIN_IDLE)
+            time.sleep(CLOSE_SETTLE)
+            self.serial.reset_input_buffer()
             self.serial.close()
         finally:
             self.pin.close()
