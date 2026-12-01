@@ -6,6 +6,7 @@ Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_ADDR        dirección Pelco-D       (por defecto 1)
     ROTOR_GPIO_CHIP   chip GPIO               (por defecto /dev/gpiochip0)
     ROTOR_GPIO_LINE   línea del pin dirección (por defecto 112)
+    ROTOR_QUERY_GAP   pausa mínima entre tramas, en s (por defecto 0.2)
     ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
 """
 
@@ -21,6 +22,9 @@ SERIAL_PORT = os.environ.get("ROTOR_PORT", "/dev/ttyTHS1")
 BAUDRATE = int(os.environ.get("ROTOR_BAUD", "2400"))
 TIMEOUT = 0.5  # segundos de espera para la respuesta del rotor
 CLOSE_SETTLE = 0.1  # segundos con el pin en reposo antes de cerrar el puerto
+# Pausa mínima entre el final de un intercambio y la siguiente trama: el rotor
+# puede necesitar tiempo antes de aceptar otra orden o consulta.
+QUERY_GAP = float(os.environ.get("ROTOR_QUERY_GAP", "0.2"))
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
 # --- Pin de dirección del transceptor RS485 ---------------------------------
@@ -101,7 +105,10 @@ def default_pin():
 class RS485Port:
     """Puerto serie half-duplex: gestiona el pin de dirección al enviar y recibir."""
 
-    def __init__(self, port=SERIAL_PORT, baudrate=BAUDRATE, timeout=TIMEOUT, pin=None):
+    def __init__(self, port=SERIAL_PORT, baudrate=BAUDRATE, timeout=TIMEOUT, pin=None,
+                 gap=QUERY_GAP):
+        self.gap = gap
+        self._last_activity = 0.0
         self.pin = pin if pin is not None else default_pin()
         # El pin se fija en reposo (TX) ANTES de abrir el puerto: el driver inicializa
         # la UART al abrirlo y falla si en ese momento el transceptor está en RX.
@@ -121,10 +128,14 @@ class RS485Port:
 
     def send(self, frame):
         """Envía una trama con el pin en TX y espera a que salga entera (sin pasar a RX)."""
+        wait = self._last_activity + self.gap - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)  # respeta la pausa mínima entre tramas
         self.pin.set(PIN_TX)
         self.serial.reset_input_buffer()
         self.serial.write(frame)
         self.serial.flush()  # tcdrain: espera a que salga el último byte
+        self._last_activity = time.monotonic()
 
     def exchange(self, frame, length=7):
         """Envía una trama y espera una respuesta de 'length' bytes.
@@ -138,6 +149,7 @@ class RS485Port:
             return self.read_frame(length)
         finally:
             self.pin.set(PIN_IDLE)
+            self._last_activity = time.monotonic()
 
     def read_frame(self, length=7):
         """Lee una trama que empiece por 0xFF. Devuelve None si vence el timeout."""

@@ -119,6 +119,9 @@ def find_position(data, expected_cmd, address):
 
 def raw_exchange(port, frame, wait=0.5):
     """Envía una trama y devuelve todos los bytes que lleguen en 'wait' segundos."""
+    pending_gap = port._last_activity + port.gap - time.monotonic()
+    if pending_gap > 0:
+        time.sleep(pending_gap)  # la pausa entre tramas no cuenta en la medida de tiempos
     t0 = time.monotonic()
     port.send(frame)
     port.pin.set(config.PIN_RX)
@@ -133,6 +136,7 @@ def raw_exchange(port, frame, wait=0.5):
     finally:
         ser.timeout = old_timeout
         port.pin.set(config.PIN_IDLE)  # volver a reposo (TX) en cuanto termina la escucha
+        port._last_activity = time.monotonic()
     return data
 
 
@@ -217,10 +221,11 @@ def test_raw(args):
 
     good = True
     try:
-        for name, query, resp_cmd in (
-            ("pan", pelcod.query_pan(args.address), pelcod.RESPONSE_PAN),
-            ("tilt", pelcod.query_tilt(args.address), pelcod.RESPONSE_TILT),
-        ):
+        print(f"  Pausa mínima entre tramas: {config.QUERY_GAP * 1000:.0f} ms")
+        pan_q = ("pan", pelcod.query_pan(args.address), pelcod.RESPONSE_PAN)
+        tilt_q = ("tilt", pelcod.query_tilt(args.address), pelcod.RESPONSE_TILT)
+        # pan, pan, tilt, tilt: distingue "falla la segunda consulta" de "no admite tilt"
+        for name, query, resp_cmd in (pan_q, pan_q, tilt_q, tilt_q):
             data = raw_exchange(port, query)
             frame_ms = len(query) * 10 / args.baud * 1000
             print(f"  {name:4}  TX: {hexs(query)}   (trama: {frame_ms:.1f} ms, "
