@@ -15,7 +15,6 @@ Uso (desde la carpeta del proyecto):
     uv run scripts/test_jetson.py --move-scan        # intenta moverlo con cada baudio y dirección
     uv run scripts/test_jetson.py --move-scan --bauds 9600 --addr-max 255   # todas las direcciones
     uv run scripts/test_jetson.py --port /dev/ttyUSB0 --baud 9600 --address 2
-    uv run scripts/test_jetson.py --port /dev/ttyUSB4 --no-pin --move   # adaptador USB-RS485
 """
 
 import argparse
@@ -28,7 +27,7 @@ import time
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-BAUDS_SCAN = (9600, 2400, 4800, 19200)
+BAUDS_SCAN = (2400, 4800, 9600, 19200)
 
 # Se cargan en load_modules(), después de fijar las variables de entorno
 config = pelcod = serial = RotorProcess = None
@@ -63,7 +62,7 @@ def hexs(data):
 def parse_args():
     p = argparse.ArgumentParser(description="Prueba del rotor Pelco-D en la Jetson")
     p.add_argument("--port", default=os.environ.get("ROTOR_PORT", "/dev/ttyTHS1"))
-    p.add_argument("--baud", type=int, default=int(os.environ.get("ROTOR_BAUD", "9600")))
+    p.add_argument("--baud", type=int, default=int(os.environ.get("ROTOR_BAUD", "2400")))
     p.add_argument("--address", type=int, default=int(os.environ.get("ROTOR_ADDR", "1")))
     p.add_argument("--chip", default=os.environ.get("ROTOR_GPIO_CHIP", "/dev/gpiochip0"))
     p.add_argument("--line", type=int, default=int(os.environ.get("ROTOR_GPIO_LINE", "112")))
@@ -82,8 +81,6 @@ def parse_args():
                    help="última dirección de --move-scan (por defecto --scan-max-address; máx. 255)")
     p.add_argument("--move", action="store_true",
                    help="mueve el rotor a derecha e izquierda para comprobar que recibe órdenes")
-    p.add_argument("--no-pin", action="store_true",
-                   help="sin pin de dirección (adaptador USB-RS485 con dirección automática)")
     p.add_argument("--sim-pin", action="store_true",
                    help="pin simulado (para probar el script sin Jetson)")
     return p.parse_args()
@@ -99,7 +96,6 @@ def load_modules(args):
         "ROTOR_GPIO_CHIP": args.chip,
         "ROTOR_GPIO_LINE": str(args.line),
         "ROTOR_SIM": "1" if args.sim_pin else "0",
-        "ROTOR_NO_PIN": "1" if args.no_pin else "0",
     })
     sys.path.insert(0, str(SRC))
     import serial as _serial
@@ -160,8 +156,8 @@ def check_environment(args):
         hint("sudo usermod -aG dialout $USER  (y cierra sesión)")
         good = False
 
-    if args.sim_pin or args.no_pin:
-        warn("sin pin real: no se comprueba el chip GPIO")
+    if args.sim_pin:
+        warn("pin simulado: no se comprueba el chip GPIO")
         return good
     if not os.path.exists(args.chip):
         fail(f"no existe {args.chip}")
@@ -178,8 +174,8 @@ def check_environment(args):
 # --- Etapa 2: pin de dirección ---------------------------------------------
 def test_pin(args):
     section(f"2. Pin de dirección ({args.chip}, línea {args.line})")
-    if args.sim_pin or args.no_pin:
-        warn("sin pin real: se omite")
+    if args.sim_pin:
+        warn("pin simulado: se omite")
         return True
     try:
         pin = config.DirectionPin(args.chip, args.line, initial=config.PIN_IDLE)

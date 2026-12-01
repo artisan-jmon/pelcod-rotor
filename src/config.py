@@ -2,12 +2,11 @@
 
 Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_PORT        puerto serie            (por defecto /dev/ttyTHS1)
-    ROTOR_BAUD        baudios                 (por defecto 9600)
+    ROTOR_BAUD        baudios                 (por defecto 2400)
     ROTOR_ADDR        dirección Pelco-D       (por defecto 1)
     ROTOR_GPIO_CHIP   chip GPIO               (por defecto /dev/gpiochip0)
     ROTOR_GPIO_LINE   línea del pin dirección (por defecto 112)
     ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
-    ROTOR_NO_PIN=1    sin pin de dirección (adaptador USB-RS485 con dirección automática)
 """
 
 import fcntl
@@ -19,7 +18,7 @@ import serial
 
 # --- Puerto serie -----------------------------------------------------------
 SERIAL_PORT = os.environ.get("ROTOR_PORT", "/dev/ttyTHS1")
-BAUDRATE = int(os.environ.get("ROTOR_BAUD", "9600"))
+BAUDRATE = int(os.environ.get("ROTOR_BAUD", "2400"))
 TIMEOUT = 0.5  # segundos de espera para la respuesta del rotor
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
@@ -34,7 +33,6 @@ PIN_RX = 1  # la Orin recibe del rotor
 # Por eso el pin solo está en RX mientras se espera la respuesta del rotor.
 PIN_IDLE = PIN_TX
 SIMULATED_PIN = os.environ.get("ROTOR_SIM") == "1"
-NO_PIN = os.environ.get("ROTOR_NO_PIN") == "1"
 
 # ioctl de la interfaz GPIO v1 del kernel (linux/gpio.h)
 _GPIO_GET_LINEHANDLE_IOCTL = 0xC16CB403          # _IOWR(0xB4, 0x03, gpiohandle_request)
@@ -93,19 +91,7 @@ class SimulatedPin:
         pass
 
 
-class NoPin:
-    """Sin pin de dirección: para adaptadores USB-RS485 que conmutan solos."""
-
-    def set(self, value):
-        pass
-
-    def close(self):
-        pass
-
-
 def default_pin():
-    if NO_PIN:
-        return NoPin()
     if SIMULATED_PIN:
         return SimulatedPin()
     return DirectionPin()
