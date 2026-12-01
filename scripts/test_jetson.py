@@ -370,6 +370,16 @@ def move_check(args):
             print(f"  {label:16} {interpret('pan', pan)}")
             print(f"  {'':16} {interpret('tilt', tilt)}")
             return pan, tilt
+        def wait_for_reply(max_s=10.0):
+            """Consulta pan cada 0,5 s hasta que responda; devuelve los segundos tardados."""
+            t0 = time.monotonic()
+            query = pelcod.query_pan(args.address)
+            while time.monotonic() - t0 < max_s:
+                if port.exchange(query, pelcod.FRAME_LEN) is not None:
+                    return time.monotonic() - t0
+                time.sleep(0.3)
+            return None
+
         read("inicio")
         for name, cmd2, _ in moves:
             speed_pan = 0x3F if cmd2 in (0x02, 0x04) else 0x00
@@ -377,7 +387,11 @@ def move_check(args):
             port.send(pelcod.build_frame(args.address, 0x00, cmd2, speed_pan, speed_tilt))
             time.sleep(2)
             port.send(stop)
-            time.sleep(0.5)
+            elapsed = wait_for_reply()
+            if elapsed is None:
+                print(f"  tras {name:10} sin respuesta durante 10 s tras parar")
+                continue
+            print(f"  tras {name:10} vuelve a responder a los {elapsed:.1f} s de parar")
             read(f"tras {name}")
     finally:
         port.send(stop)
