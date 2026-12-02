@@ -8,6 +8,8 @@ Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_GPIO_LINE   línea del pin dirección (por defecto 112)
     ROTOR_QUERY_GAP   pausa mínima entre tramas, en s (por defecto 0.2)
     ROTOR_RETRIES     reintentos de una consulta sin respuesta (por defecto 2)
+    ROTOR_TX_SWITCH   cómo pasar a RX tras enviar: "timed" (por defecto) o "drain"
+    ROTOR_TX_MARGIN   margen tras el último bit en modo "timed", en bits (por defecto 0.5)
     ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
 """
 
@@ -27,6 +29,14 @@ CLOSE_SETTLE = 0.1  # segundos con el pin en reposo antes de cerrar el puerto
 # puede necesitar tiempo antes de aceptar otra orden o consulta.
 QUERY_GAP = float(os.environ.get("ROTOR_QUERY_GAP", "0.2"))
 RETRIES = int(os.environ.get("ROTOR_RETRIES", "2"))  # reintentos si una consulta no responde
+# Cuándo se suelta el bus (pin a RX) tras enviar una trama:
+#   "drain": se espera a tcdrain (serial.flush()). En la Orin vuelve unos ms tarde y con
+#            retraso variable: si el rotor contesta rápido, el inicio de la respuesta choca
+#            con nuestro transmisor aún activo y se pierde.
+#   "timed": se calcula la duración de la trama (10 bits por byte) y se cambia el pin justo
+#            al terminar el último bit + TX_MARGIN bits, como hace un FTDI por hardware.
+TX_SWITCH = os.environ.get("ROTOR_TX_SWITCH", "timed")
+TX_MARGIN_BITS = float(os.environ.get("ROTOR_TX_MARGIN", "0.5"))
 ADDRESS = int(os.environ.get("ROTOR_ADDR", "1"))
 
 # --- Pin de dirección del transceptor RS485 ---------------------------------
@@ -108,7 +118,11 @@ class RS485Port:
     """Puerto serie half-duplex: gestiona el pin de dirección al enviar y recibir."""
 
     def __init__(self, port=SERIAL_PORT, baudrate=BAUDRATE, timeout=TIMEOUT, pin=None,
-                 gap=QUERY_GAP):
+                 gap=QUERY_GAP, tx_switch=TX_SWITCH, tx_margin_bits=TX_MARGIN_BITS):
+        if tx_switch not in ("timed", "drain"):
+            raise ValueError(f"tx_switch debe ser 'timed' o 'drain', no {tx_switch!r}")
+        self.tx_switch = tx_switch
+        self.tx_margin_bits = tx_margin_bits
         self.timeout = timeout
         self.gap = gap
         self._last_activity = 0.0
@@ -136,8 +150,19 @@ class RS485Port:
             time.sleep(wait)  # respeta la pausa mínima entre tramas
         self.pin.set(PIN_TX)
         self.serial.reset_input_buffer()
+        baud = self.serial.baudrate
+        start = time.perf_counter()
         self.serial.write(frame)
-        self.serial.flush()  # tcdrain: espera a que salga el último byte
+        if self.tx_switch == "drain":
+            self.serial.flush()  # tcdrain: espera a que el driver dé por enviada la trama
+        else:
+            # Fin del último bit de parada (8N1 = 10 bits por byte) + margen.
+            end = start + (len(frame) * 10 + self.tx_margin_bits) / baud
+            remaining = end - time.perf_counter()
+            if remaining > 0.002:
+                time.sleep(remaining - 0.002)   # dormir casi todo...
+            while time.perf_counter() < end:    # ...y afinar los últimos 2 ms
+                pass
         self._last_activity = time.monotonic()
 
     def exchange(self, frame, length=7):

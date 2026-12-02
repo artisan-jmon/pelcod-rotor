@@ -12,6 +12,7 @@ Uso (desde la carpeta del proyecto):
     uv run scripts/test_jetson.py --toggle-pin       # conmuta el pin para medirlo con multímetro/LED
     uv run scripts/test_jetson.py --scan             # busca baudios y dirección si el rotor no responde
     uv run scripts/test_jetson.py --move             # mueve el rotor (comprueba que recibe órdenes)
+    uv run scripts/test_jetson.py --poll-test        # fiabilidad de las respuestas con el rotor quieto
     uv run scripts/test_jetson.py --move-check       # lee, mueve y vuelve a leer (valida unidades)
     uv run scripts/test_jetson.py --move-scan        # intenta moverlo con cada baudio y dirección
     uv run scripts/test_jetson.py --move-scan --bauds 9600 --addr-max 255   # todas las direcciones
@@ -80,6 +81,8 @@ def parse_args():
     p.add_argument("--addr-min", type=int, default=0, help="primera dirección de --move-scan")
     p.add_argument("--addr-max", type=int, default=None,
                    help="última dirección de --move-scan (por defecto --scan-max-address; máx. 255)")
+    p.add_argument("--poll-test", action="store_true",
+                   help="mide cuántas consultas responde el rotor quieto con distintas pausas")
     p.add_argument("--move-check", action="store_true",
                    help="lee la posición, mueve el rotor y vuelve a leer (para validar unidades)")
     p.add_argument("--move", action="store_true",
@@ -346,6 +349,48 @@ def test_move(args):
     return True
 
 
+# --- Fiabilidad de las respuestas -----------------------------------------
+def poll_test(args):
+    modes = ("drain", "timed")
+    gaps = (0.2, 0.5)
+    section(f"Fiabilidad: {args.count} consultas de pan por modo {modes} y pausa {gaps} s")
+    try:
+        port = config.RS485Port(args.port, args.baud)
+    except (OSError, serial.SerialException) as error:
+        fail(f"no se pudo abrir el puerto: {error}")
+        return False
+    query = pelcod.query_pan(args.address)
+    frame_ms = len(query) * 10 / args.baud * 1000
+    print(f"  Trama de {frame_ms:.1f} ms. 'pin a RX' = cuándo soltamos el bus desde el inicio del envío.")
+    try:
+        for mode in modes:
+            port.tx_switch = mode
+            for gap in gaps:
+                port.gap = gap
+                results, latencies, switches = [], [], []
+                for _ in range(args.count):
+                    data = raw_exchange(port, query)
+                    switches.append(raw_exchange.switch_ms)
+                    value = find_position(data, pelcod.RESPONSE_PAN, args.address)
+                    if value is not None:
+                        results.append("o")
+                        latencies.append(raw_exchange.reply_ms)
+                    else:
+                        results.append("." if not data else "x")
+                        if data:
+                            print(f"    fallo con bytes: {hexs(data)}")
+                hits = results.count("o")
+                sw = f"pin a RX {min(switches):.1f}-{max(switches):.1f} ms"
+                lat = (f", primer byte a {min(latencies):.1f}-{max(latencies):.1f} ms"
+                       if latencies else "")
+                print(f"  {mode:5} pausa {gap:.1f} s: {hits:2}/{args.count}  "
+                      f"{''.join(results)}  ({sw}{lat})")
+    finally:
+        port.close()
+    print("  o = respuesta válida, . = no llega nada, x = llegan bytes no válidos")
+    return True
+
+
 # --- Comprobación de unidades con movimiento -------------------------------
 def move_check(args):
     section("Comprobación de unidades: leer, mover, volver a leer")
@@ -476,6 +521,8 @@ def main():
         return 1
     if not test_pin(args):
         return 1
+    if args.poll_test:
+        return 0 if poll_test(args) else 1
     if args.move_check:
         return 0 if move_check(args) else 1
     if args.move_scan:
