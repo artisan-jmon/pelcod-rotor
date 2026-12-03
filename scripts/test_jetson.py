@@ -148,7 +148,7 @@ def raw_exchange(port, frame, wait=0.5):
             else:
                 time.sleep(0.002)
     finally:
-        port.pin.set(config.PIN_IDLE)  # volver a reposo (TX) en cuanto termina la escucha
+        port.pin.set(config.PIN_IDLE)  # volver a reposo en cuanto termina la escucha
         port._last_activity = time.monotonic()
     return bytes(data)
 
@@ -223,7 +223,8 @@ def test_pin(args):
             hint(f"la línea {args.line} no existe en {args.chip}; prueba otro --chip")
         return False
     try:
-        ok(f"línea {args.line} reservada como salida, en reposo TX ({config.PIN_IDLE})")
+        idle = "RX" if config.PIN_IDLE == config.PIN_RX else "TX"
+        ok(f"línea {args.line} reservada como salida, en reposo {idle} ({config.PIN_IDLE})")
         if args.toggle_pin:
             print("  Conmutando el pin (mide con multímetro o LED). Ctrl+C para parar.")
             try:
