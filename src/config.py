@@ -11,9 +11,12 @@ Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_TX_SWITCH   cómo pasar a RX tras enviar: "timed" (por defecto) o "drain"
     ROTOR_TX_MARGIN   margen tras el último bit en modo "timed", en bits (por defecto 0.5)
     ROTOR_IDLE        estado de reposo del pin: "rx" (por defecto, bus polarizado) o "tx"
+    ROTOR_CLOSE_BAUD  baudios a los que se deja la UART al cerrar (por defecto 115200; 0 = no tocar)
+    ROTOR_OPEN_RETRY  segundos reintentando abrir el puerto si falla con -110 (por defecto 5)
     ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
 """
 
+import errno
 import fcntl
 import os
 import struct
@@ -55,6 +58,15 @@ PIN_RX = 1  # la Orin recibe del rotor
 # Con el bus polarizado, el reposo correcto es RX (como cualquier equipo RS485).
 PIN_IDLE = PIN_TX if os.environ.get("ROTOR_IDLE", "rx").lower() == "tx" else PIN_RX
 IDLE_SETTLE = 0.02  # segundos con el pin en reposo antes de abrir el puerto
+
+# Reapertura del puerto (driver serial-tegra): tras cerrar /dev/ttyTHS1 a 2400 baudios,
+# la siguiente apertura falla durante unos segundos con "Failed to enable FIFO mode: -110".
+# Hipótesis: el driver espera la activación de la FIFO con un tiempo pensado para
+# velocidades altas y el hardware aún conserva los 2400 baudios. Por eso, antes de
+# cerrar, se deja la UART a CLOSE_BAUD, y si la apertura falla se reintenta.
+CLOSE_BAUD = int(os.environ.get("ROTOR_CLOSE_BAUD", "115200"))
+OPEN_RETRY_S = float(os.environ.get("ROTOR_OPEN_RETRY", "5"))
+OPEN_RETRY_INTERVAL = 0.5
 SIMULATED_PIN = os.environ.get("ROTOR_SIM") == "1"
 
 # ioctl de la interfaz GPIO v1 del kernel (linux/gpio.h)
@@ -137,18 +149,31 @@ class RS485Port:
         # UART al abrirlo y necesita que su entrada RX esté en reposo en ese momento.
         self.pin.set(PIN_IDLE)
         time.sleep(IDLE_SETTLE)
+        self.open_attempts = 0
         try:
-            self.serial = serial.Serial(
-                port, baudrate,
-                bytesize=serial.EIGHTBITS,
-                parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE,
-                timeout=timeout,
-                write_timeout=1.0,
-            )
+            self.serial = self._open_with_retry(port, baudrate, timeout)
         except Exception:
             self.pin.close()
             raise
+
+    def _open_with_retry(self, port, baudrate, timeout):
+        """Abre el puerto; si el driver falla con ETIMEDOUT (-110), reintenta un rato."""
+        deadline = time.monotonic() + OPEN_RETRY_S
+        while True:
+            self.open_attempts += 1
+            try:
+                return serial.Serial(
+                    port, baudrate,
+                    bytesize=serial.EIGHTBITS,
+                    parity=serial.PARITY_NONE,
+                    stopbits=serial.STOPBITS_ONE,
+                    timeout=timeout,
+                    write_timeout=1.0,
+                )
+            except serial.SerialException as error:
+                if getattr(error, "errno", None) != errno.ETIMEDOUT or time.monotonic() >= deadline:
+                    raise
+                time.sleep(OPEN_RETRY_INTERVAL)
 
     def send(self, frame):
         """Envía una trama con el pin en TX, espera a que salga entera y vuelve a reposo."""
@@ -216,6 +241,8 @@ class RS485Port:
             self.pin.set(PIN_IDLE)
             time.sleep(CLOSE_SETTLE)
             self.serial.reset_input_buffer()
+            if CLOSE_BAUD:
+                self.serial.baudrate = CLOSE_BAUD  # dejar la UART "rápida" para la próxima apertura
             self.serial.close()
         finally:
             self.pin.close()

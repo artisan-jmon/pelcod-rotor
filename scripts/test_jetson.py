@@ -13,6 +13,8 @@ Uso (desde la carpeta del proyecto):
     uv run scripts/test_jetson.py --scan             # busca baudios y dirección si el rotor no responde
     uv run scripts/test_jetson.py --move             # mueve el rotor (comprueba que recibe órdenes)
     uv run scripts/test_jetson.py --poll-test        # fiabilidad de las respuestas con el rotor quieto
+    uv run scripts/test_jetson.py --reopen-test      # abre y cierra el puerto varias veces (-110)
+    uv run scripts/test_jetson.py --reopen-test --no-close-baud --no-open-retry   # sin las correcciones
     uv run scripts/test_jetson.py --move-check       # lee, mueve y vuelve a leer (valida unidades)
     uv run scripts/test_jetson.py --move-scan        # intenta moverlo con cada baudio y dirección
     uv run scripts/test_jetson.py --move-scan --bauds 9600 --addr-max 255   # todas las direcciones
@@ -81,6 +83,12 @@ def parse_args():
     p.add_argument("--addr-min", type=int, default=0, help="primera dirección de --move-scan")
     p.add_argument("--addr-max", type=int, default=None,
                    help="última dirección de --move-scan (por defecto --scan-max-address; máx. 255)")
+    p.add_argument("--reopen-test", action="store_true",
+                   help="abre, consulta y cierra el puerto --count veces seguidas")
+    p.add_argument("--no-close-baud", action="store_true",
+                   help="no dejar la UART a 115200 al cerrar (ROTOR_CLOSE_BAUD=0)")
+    p.add_argument("--no-open-retry", action="store_true",
+                   help="no reintentar la apertura si falla con -110 (ROTOR_OPEN_RETRY=0)")
     p.add_argument("--poll-test", action="store_true",
                    help="mide cuántas consultas responde el rotor quieto con distintas pausas")
     p.add_argument("--move-check", action="store_true",
@@ -102,6 +110,8 @@ def load_modules(args):
         "ROTOR_GPIO_CHIP": args.chip,
         "ROTOR_GPIO_LINE": str(args.line),
         "ROTOR_SIM": "1" if args.sim_pin else "0",
+        **({"ROTOR_CLOSE_BAUD": "0"} if args.no_close_baud else {}),
+        **({"ROTOR_OPEN_RETRY": "0"} if args.no_open_retry else {}),
     })
     sys.path.insert(0, str(SRC))
     import serial as _serial
@@ -350,6 +360,48 @@ def test_move(args):
     return True
 
 
+# --- Reapertura del puerto -------------------------------------------------
+def reopen_test(args):
+    section(f"Reapertura: {args.count} ciclos abrir -> consultar pan -> cerrar "
+            f"(cierre a {config.CLOSE_BAUD or 'sin cambiar'} baudios, "
+            f"reintentos {config.OPEN_RETRY_S:.0f} s)")
+    opened_first, opened_retry, failed, replies = 0, 0, 0, 0
+    for i in range(1, args.count + 1):
+        t0 = time.monotonic()
+        try:
+            port = config.RS485Port(args.port, args.baud)
+        except (OSError, serial.SerialException) as error:
+            failed += 1
+            print(f"  {i:3}  NO abre ({time.monotonic() - t0:.1f} s): {error}")
+            time.sleep(0.2)
+            continue
+        open_s = time.monotonic() - t0
+        try:
+            data = port.exchange(pelcod.query_pan(args.address), pelcod.FRAME_LEN)
+        finally:
+            port.close()
+        ok_reply = data is not None
+        replies += ok_reply
+        if port.open_attempts == 1:
+            opened_first += 1
+            how = "abre a la primera"
+        else:
+            opened_retry += 1
+            how = f"abre tras {port.open_attempts} intentos ({open_s:.1f} s)"
+        print(f"  {i:3}  {how:32} respuesta: {'sí' if ok_reply else 'no'}")
+        time.sleep(0.2)
+    print(f"  Resumen: {opened_first} a la primera, {opened_retry} con reintentos, "
+          f"{failed} sin abrir; {replies} respuestas")
+    if failed:
+        fail("hubo aperturas que no se recuperaron")
+        return False
+    if opened_retry:
+        warn("hizo falta reintentar: el -110 sigue apareciendo, pero los reintentos lo cubren")
+    else:
+        ok("todas las aperturas a la primera")
+    return True
+
+
 # --- Fiabilidad de las respuestas -----------------------------------------
 def poll_test(args):
     modes = ("drain", "timed")
@@ -522,6 +574,8 @@ def main():
         return 1
     if not test_pin(args):
         return 1
+    if args.reopen_test:
+        return 0 if reopen_test(args) else 1
     if args.poll_test:
         return 0 if poll_test(args) else 1
     if args.move_check:
