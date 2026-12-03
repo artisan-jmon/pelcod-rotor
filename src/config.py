@@ -10,6 +10,7 @@ Todos los valores se pueden sobreescribir con variables de entorno:
     ROTOR_RETRIES     reintentos de una consulta sin respuesta (por defecto 2)
     ROTOR_TX_SWITCH   cómo pasar a RX tras enviar: "timed" (por defecto) o "drain"
     ROTOR_TX_MARGIN   margen tras el último bit en modo "timed", en bits (por defecto 0.5)
+    ROTOR_IDLE        estado de reposo del pin: "rx" (por defecto, bus polarizado) o "tx"
     ROTOR_SIM=1       usar un pin simulado (para depurar sin el Jetson)
 """
 
@@ -44,11 +45,16 @@ GPIO_CHIP = os.environ.get("ROTOR_GPIO_CHIP", "/dev/gpiochip0")
 GPIO_LINE = int(os.environ.get("ROTOR_GPIO_LINE", "112"))
 PIN_TX = 0  # la Orin transmite al rotor
 PIN_RX = 1  # la Orin recibe del rotor
-# Estado de reposo del pin: TX. En RX, con el bus en reposo, la línea RX de la UART
-# queda a nivel bajo, y si el puerto se abre (o se cierra) así, el driver falla con
-# "Failed to enable FIFO mode: -110" y la UART queda bloqueada hasta reiniciar.
-# Por eso el pin solo está en RX mientras se espera la respuesta del rotor.
-PIN_IDLE = PIN_TX
+# Estado de reposo del pin (al abrir y cerrar el puerto y entre tramas).
+# El driver de la UART falla al abrir ("Failed to enable FIFO mode: -110") si la
+# entrada RX de la UART no está en reposo (nivel alto) en ese momento:
+#   - En TX, el receptor del transceptor está apagado y su salida queda desconectada:
+#     la entrada RX de la UART flota.
+#   - En RX, el receptor da un "1" firme SOLO si el bus está polarizado
+#     (1 kΩ de D+ a +5 V y 1 kΩ de D− a GND). Sin polarización da un nivel bajo.
+# Con el bus polarizado, el reposo correcto es RX (como cualquier equipo RS485).
+PIN_IDLE = PIN_TX if os.environ.get("ROTOR_IDLE", "rx").lower() == "tx" else PIN_RX
+IDLE_SETTLE = 0.02  # segundos con el pin en reposo antes de abrir el puerto
 SIMULATED_PIN = os.environ.get("ROTOR_SIM") == "1"
 
 # ioctl de la interfaz GPIO v1 del kernel (linux/gpio.h)
@@ -127,9 +133,10 @@ class RS485Port:
         self.gap = gap
         self._last_activity = 0.0
         self.pin = pin if pin is not None else default_pin()
-        # El pin se fija en reposo (TX) ANTES de abrir el puerto: el driver inicializa
-        # la UART al abrirlo y falla si en ese momento el transceptor está en RX.
+        # El pin se fija en reposo ANTES de abrir el puerto: el driver inicializa la
+        # UART al abrirlo y necesita que su entrada RX esté en reposo en ese momento.
         self.pin.set(PIN_IDLE)
+        time.sleep(IDLE_SETTLE)
         try:
             self.serial = serial.Serial(
                 port, baudrate,
@@ -144,7 +151,7 @@ class RS485Port:
             raise
 
     def send(self, frame):
-        """Envía una trama con el pin en TX y espera a que salga entera (sin pasar a RX)."""
+        """Envía una trama con el pin en TX, espera a que salga entera y vuelve a reposo."""
         wait = self._last_activity + self.gap - time.monotonic()
         if wait > 0:
             time.sleep(wait)  # respeta la pausa mínima entre tramas
@@ -163,13 +170,14 @@ class RS485Port:
                 time.sleep(remaining - 0.002)   # dormir casi todo...
             while time.perf_counter() < end:    # ...y afinar los últimos 2 ms
                 pass
+        self.pin.set(PIN_IDLE)
         self._last_activity = time.monotonic()
 
     def exchange(self, frame, length=7):
         """Envía una trama y espera una respuesta de 'length' bytes.
 
-        El pin pasa a RX solo después de que salga la trama y vuelve a TX (reposo)
-        en cuanto llega la respuesta o vence el timeout.
+        El pin pasa a RX justo al terminar la trama y vuelve al estado de reposo en
+        cuanto llega la respuesta o vence el timeout.
         """
         self.send(frame)
         self.pin.set(PIN_RX)
@@ -201,7 +209,7 @@ class RS485Port:
 
     def close(self):
         try:
-            # Antes de cerrar: pin en reposo (TX), esperar a que la línea RX lleve un
+            # Antes de cerrar: pin en reposo, esperar a que la línea RX lleve un
             # rato en reposo y vaciar la entrada. Así la UART no se cierra con un
             # "break" pendiente de una escucha sin respuesta (posible causa del -110
             # al reabrir el puerto).

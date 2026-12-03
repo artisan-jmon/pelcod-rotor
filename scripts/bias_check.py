@@ -59,9 +59,10 @@ def main():
     except KeyboardInterrupt:
         print()
     finally:
-        pin.set(config.PIN_IDLE)   # dejar el transceptor en reposo (TX) al terminar
+        pin.set(config.PIN_IDLE)   # dejar el transceptor en su estado de reposo
         pin.close()
-        print("Pin en reposo (TX) y liberado.")
+        idle = "RX" if config.PIN_IDLE == config.PIN_RX else "TX"
+        print(f"Pin en reposo ({idle}) y liberado.")
 
 
 if __name__ == "__main__":
